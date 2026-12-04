@@ -1,0 +1,48 @@
+# 포트홀 검출 시스템 설정 (모든 설정값은 여기서만 바꾼다)
+
+[camera]
+# 0, 1 ... = 웹캠 번호 / 영상 파일 경로 = 영상으로 테스트 / "iphone" = 아이폰 카메라 (USB 핫스팟)
+source = "0"
+
+[iphone]
+port = 8443          # 카메라 페이지 https://<노트북IP>:8443
+setup_port = 8080    # 최초 1회 준비 페이지 http://<노트북IP>:8080
+width = 1280
+height = 720
+jpeg_quality = 0.8
+
+[model]
+path = "../best7.pt"         # 저장소 루트의 팀 최신 모델 (2026-11-23 학습, 학습 해상도 960)
+pipeline_dir = ".."          # 팀 원본 pothole_pipeline.py 가 있는 폴더 (저장소 루트)
+conf = 0.40          # 이 신뢰도 미만 검출은 버림
+imgsz = 960          # 학습 해상도와 맞춤 (느리면 640)
+
+[gps]
+port = "auto"        # "auto" = CP210x(LC29H) 자동 탐색, 또는 "COM3"
+baud = 115200
+wait_fix_s = 60      # 운행 시작 전 위치 수신 대기 최대 시간
+
+[drive]
+show = true                  # 실시간 화면 표시 (q 로 종료)
+save_video = false           # 결과 영상 저장
+snapshot_interval_s = 1.0    # 검출 캡처 최소 간격
+auto_postprocess = true      # 운행 종료 시 지도 자동 생성
+
+[accuracy]
+# C1 GPS 시각 재계산
+rebase_window_s = 60.0
+# C2 GPS 품질 필터
+min_fix_quality = 1
+min_satellites = 6
+max_hdop = 2.5
+max_speed_mps = 70.0
+jump_margin_m = 15.0
+# C3 시간 보간 매칭
+max_gap_ms = 2500.0
+nearest_fallback_ms = 800.0
+# C4 신뢰도 가중 병합
+track_gap_ms = 600.0
+merge_m = 5.0
+
+[map]
+basemap = "osm"      # "osm" 또는 "satellite"
