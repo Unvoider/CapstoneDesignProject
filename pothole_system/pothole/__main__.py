@@ -5,6 +5,7 @@
     python -m pothole post  [--run data/runs/run_...] [--basemap osm|satellite]
     python -m pothole check
     python -m pothole iphone [--seconds 300] [--no-show]   아이폰 카메라 연결 시험
+    python -m pothole view  [--run data/runs/run_...]       결과 지도 열기 (노트북 안 웹서버)
 """
 
 import argparse
@@ -25,9 +26,19 @@ def _setup_logging(log_file: Path | None = None):
                         handlers=handlers, force=True)
 
 
-def _print_result(run_dir: Path):
-    html = run_dir / "out" / "pothole_map.html"
-    print(f"\n결과 지도: {html}" if html.exists() else f"\n지도 없음 (자세한 내용: {run_dir / 'out' / 'summary.json'})")
+def _print_result(run_dir: Path, cfg: dict):
+    out = run_dir / "out"
+    html, png = out / "pothole_map.html", out / "pothole_map.png"
+    if not html.exists():
+        print(f"\n지도 없음 (자세한 내용: {out / 'summary.json'})")
+        return
+    print(f"\n결과 지도: {html}")
+    if png.exists():
+        print(f"지도 이미지(공유용): {png}")
+    if cfg["map"].get("auto_open", True):
+        _serve_map(run_dir)
+    else:
+        print("지도 보기: view.bat (파일을 직접 열면 OpenStreetMap 배경이 차단됨)")
 
 
 def cmd_drive(args, cfg):
@@ -39,7 +50,7 @@ def cmd_drive(args, cfg):
     run_dir = drive.run(cfg, use_gps=not args.no_gps, max_frames=args.max_frames)
     if cfg["drive"]["auto_postprocess"]:
         postprocess.process(run_dir, cfg)
-        _print_result(run_dir)
+        _print_result(run_dir, cfg)
 
 
 def cmd_post(args, cfg):
@@ -50,7 +61,42 @@ def cmd_post(args, cfg):
     if run_dir is None:
         raise SystemExit("처리할 운행이 없습니다 (data/runs 가 비어 있음).")
     postprocess.process(run_dir, cfg)
-    _print_result(run_dir)
+    _print_result(run_dir, cfg)
+
+
+def cmd_view(args, cfg):
+    from . import postprocess
+    run_dir = Path(args.run) if args.run else postprocess.latest_run()
+    if run_dir is None or not (run_dir / "out" / "pothole_map.html").exists():
+        raise SystemExit("열 지도가 없습니다. 먼저 운행하거나 map.bat으로 지도를 만드세요.")
+    _serve_map(run_dir)
+
+
+def _serve_map(run_dir: Path):
+    """
+    결과 지도를 http://127.0.0.1 로 연다.
+    OSM 타일 서버는 Referer 없는 요청(file://로 연 지도)을 차단하므로, 노트북 안 웹서버로 열어
+    브라우저가 Referer를 보내게 한다. 지도를 보는 동안 이 창(서버)을 켜 두어야 한다.
+    """
+    import functools
+    import webbrowser
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+    out_dir = run_dir / "out"
+
+    class Quiet(SimpleHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(out_dir)))
+    url = f"http://127.0.0.1:{server.server_address[1]}/pothole_map.html"
+    print(f"결과 지도: {url}\n(지도를 보는 동안 이 창을 닫지 마세요. 끝내려면 Ctrl+C)")
+    webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
 
 
 def cmd_check(args, cfg):
@@ -135,6 +181,9 @@ def main():
 
     sub.add_parser("check", help="GPS·카메라·모델 점검")
 
+    p = sub.add_parser("view", help="결과 지도 열기 (노트북 안 웹서버)")
+    p.add_argument("--run", default=None, help="운행 폴더 (기본: 가장 최근)")
+
     p = sub.add_parser("iphone", help="아이폰 카메라 연결 시험")
     p.add_argument("--seconds", type=float, default=300)
     p.add_argument("--no-show", action="store_true")
@@ -143,7 +192,8 @@ def main():
     cfg = config.load()
     logs = {"check": "check_log.txt", "iphone": "iphone_test_log.txt"}
     _setup_logging(config.DATA_DIR / logs[args.cmd] if args.cmd in logs else None)
-    {"drive": cmd_drive, "post": cmd_post, "check": cmd_check, "iphone": cmd_iphone}[args.cmd](args, cfg)
+    {"drive": cmd_drive, "post": cmd_post, "check": cmd_check, "iphone": cmd_iphone,
+     "view": cmd_view}[args.cmd](args, cfg)
 
 
 if __name__ == "__main__":

@@ -186,9 +186,9 @@ class IphoneSource:
     """camera.open_source('iphone') 가 돌려주는 소스. CvSource와 같은 read()/release()."""
 
     def __init__(self, icfg: dict, first_frame_timeout_s: float = 300):
-        for f in ("ca.crt", "server.crt", "server.key"):
-            if not (CERT_DIR / f).exists():
-                raise RuntimeError(f"인증서 파일이 없습니다: {CERT_DIR / f}")
+        if not all((CERT_DIR / f).exists() for f in ("ca.crt", "server.crt", "server.key")):
+            from .certs import make
+            make(CERT_DIR)
         self.icfg = icfg
         self.hub = _Hub()
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

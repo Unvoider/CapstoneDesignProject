@@ -7,9 +7,12 @@
     snapshots/        검출 순간 캡처
     meta.json         설정·통계
     run.log
-    drive.mp4         (save_video = true 일 때)
+    markers.jsonl     m 키를 누른 순간 (실측: 표적 통과 표시)
+    drive.mp4         원본 영상 (save_video = true 일 때, 검출 박스 없음)
+    frames.csv        drive.mp4 각 프레임의 촬영 시각 (save_video = true 일 때)
 """
 
+import csv
 import json
 import logging
 import os
@@ -70,7 +73,7 @@ def _frame_record(payload: dict, mono_ns: int, wall: float, w: int, h: int) -> d
     }
 
 
-def _draw_status(frame, payload, gps_status, no_frame_warning=False):
+def _draw_status(frame, payload, gps_status, marks=0, mark_flash=False):
     cv2.putText(frame, f"Frame {payload['frame_id']} | Potholes {payload['total_count']} | "
                        f"{payload['inference_ms']:.0f}ms",
                 (20, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
@@ -87,6 +90,22 @@ def _draw_status(frame, payload, gps_status, no_frame_warning=False):
     else:
         text, color = f"GPS: no fix (sats={gps_status['last']['satellites_used']})", (0, 165, 255)
     cv2.putText(frame, text, (20, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+    cv2.putText(frame, f"MARK (m): {marks}", (20, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                (0, 0, 255) if mark_flash else (255, 255, 255), 2)
+    if mark_flash:
+        h, w = frame.shape[:2]
+        cv2.rectangle(frame, (0, 0), (w - 1, h - 1), (0, 0, 255), 12)
+    return frame
+
+
+def _draw_field_lines(frame, fcfg: dict):
+    """실측 준비용 기준선 (config [field]). 출발 전 줄자로 이 선에 걸리는 땅까지 거리를 잰다. 저장 영상에는 안 그림."""
+    h, w = frame.shape[:2]
+    for key, color in (("ref_line_y", (0, 0, 255)), ("mid_line_y", (0, 200, 255))):
+        y = fcfg.get(key)
+        if y:
+            yy = int(round(min(float(y), 0.999) * h))
+            cv2.line(frame, (0, yy), (w, yy), color, 2)
     return frame
 
 
@@ -98,7 +117,7 @@ def run(cfg: dict, use_gps: bool = True, max_frames: int = 0) -> Path:
     logging.getLogger().addHandler(fh)
     logger.info(f"운행 폴더: {run_dir}")
 
-    dcfg, gcfg = cfg["drive"], cfg["gps"]
+    dcfg, gcfg, fcfg = cfg["drive"], cfg["gps"], cfg.get("field", {})
 
     # GPS
     gps = None
@@ -121,10 +140,16 @@ def run(cfg: dict, use_gps: bool = True, max_frames: int = 0) -> Path:
     pipeline = load_team_pipeline(cfg["model"])
     src = open_source(cfg["camera"]["source"], cfg.get("iphone"))
 
-    writer = None
+    writer, frames_csv, frames_w = None, None, None
     if dcfg["save_video"]:
+        # 원본 프레임(박스 없음)과 프레임별 촬영 시각 → 나중에 다시 돌려 분석할 수 있다
         writer = cv2.VideoWriter(str(raw / "drive.mp4"), cv2.VideoWriter_fourcc(*"mp4v"),
                                  src.fps, (src.width, src.height))
+        frames_csv = (raw / "frames.csv").open("w", newline="", encoding="utf-8")
+        frames_w = csv.writer(frames_csv)
+        frames_w.writerow(["video_index", "frame_id", "frame_captured_mono_ns", "frame_captured_utc"])
+    markers = (raw / "markers.jsonl").open("a", encoding="utf-8")
+    n_marks, flash_until, video_index = 0, 0.0, 0
 
     meta = {
         "started_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -152,18 +177,40 @@ def run(cfg: dict, use_gps: bool = True, max_frames: int = 0) -> Path:
                     det_file.flush()
                     detected += 1
 
+                if writer is not None:
+                    out_frame = frame if (frame.shape[1], frame.shape[0]) == (src.width, src.height) \
+                        else cv2.resize(frame, (src.width, src.height))
+                    writer.write(out_frame)
+                    frames_w.writerow([video_index, frame_id, mono_ns,
+                                       datetime.fromtimestamp(wall, tz=timezone.utc).isoformat(timespec="milliseconds")])
+                    video_index += 1
+
                 vis = pipeline.draw_bounding_boxes(frame, payload)
-                _draw_status(vis, payload, gps.status() if gps else None)
+                _draw_status(vis, payload, gps.status() if gps else None,
+                             marks=n_marks, mark_flash=time.monotonic() < flash_until)
+                if fcfg.get("show_lines", True):
+                    _draw_field_lines(vis, fcfg)
 
                 if payload["total_count"] > 0 and wall - last_snap >= dcfg["snapshot_interval_s"]:
                     cv2.imwrite(str(raw / "snapshots" / f"frame_{frame_id:06d}.jpg"), vis)
                     last_snap = wall
-                if writer is not None:
-                    writer.write(vis)
                 if dcfg["show"]:
                     cv2.imshow("Pothole Drive", vis)
-                    if cv2.waitKey(1) & 0xFF == ord("q"):
+                    key = cv2.waitKey(1) & 0xFF
+                    if key == ord("q"):
                         break
+                    if key == ord("m"):
+                        # 표적 통과 표시: 키를 누른 순간(노트북 시계)과 그때 화면의 프레임 시각을 함께 남긴다
+                        n_marks += 1
+                        press_ns = time.monotonic_ns()
+                        markers.write(json.dumps({
+                            "marker_id": n_marks, "press_mono_ns": press_ns,
+                            "press_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                            "frame_id": frame_id, "frame_captured_mono_ns": mono_ns,
+                        }) + "\n")
+                        markers.flush()
+                        flash_until = time.monotonic() + 0.5
+                        logger.info(f"표시 #{n_marks}")
 
                 frame_id += 1
                 if max_frames and frame_id >= max_frames:
@@ -173,8 +220,10 @@ def run(cfg: dict, use_gps: bool = True, max_frames: int = 0) -> Path:
         logger.info("사용자 종료")
     finally:
         src.release()
+        markers.close()
         if writer is not None:
             writer.release()
+            frames_csv.close()
         cv2.destroyAllWindows()
         if gps:
             gps.stop()
@@ -188,6 +237,7 @@ def run(cfg: dict, use_gps: bool = True, max_frames: int = 0) -> Path:
             "gps_samples": st["samples"] if st else 0,
             "gps_valid_samples": st["valid"] if st else 0,
             "gps_reconnects": st["reconnects"] if st else 0,
+            "markers": n_marks, "video_frames": video_index,
         })
         if hasattr(src, "stats"):
             meta["camera_stats"] = src.stats()
